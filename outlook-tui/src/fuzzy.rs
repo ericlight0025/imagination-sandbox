@@ -36,8 +36,10 @@ pub fn score_mail(mail: &Mail, keywords: &[String]) -> Option<i64> {
         if let Some(s) = score_field(&sender, q, false) {
             best_for_kw = Some(best_for_kw.map_or(s * 2, |cur| cur.max(s * 2)));
         }
-        if let Some(s) = score_field(&mail.body_text, q, true) {
-            best_for_kw = Some(best_for_kw.map_or(s, |cur| cur.max(s)));
+        if !mail.body_text.is_empty() {
+            if let Some(s) = score_field(&mail.body_text, q, true) {
+                best_for_kw = Some(best_for_kw.map_or(s, |cur| cur.max(s)));
+            }
         }
 
         total += best_for_kw?;

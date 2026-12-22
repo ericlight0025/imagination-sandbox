@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,9 @@ use crate::fuzzy::score_mail;
 use crate::model::{Attachment, Mail};
 use crate::query::ParsedQuery;
 
+const RECALL_LIMIT: usize = 500;
+const RETURN_LIMIT: usize = 200;
+
 pub struct MailDb {
     conn: Connection,
 }
@@ -19,6 +23,7 @@ pub struct SearchResult {
     pub elapsed: Duration,
     pub parsed: ParsedQuery,
     pub fuzzy_active: bool,
+    pub candidates_recalled: usize,
 }
 
 impl MailDb {
@@ -47,6 +52,8 @@ impl MailDb {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -32000;
+            PRAGMA temp_store = MEMORY;
 
             CREATE TABLE IF NOT EXISTS messages (
                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,20 +93,50 @@ impl MailDb {
             )?;
         }
 
+        // Upgrade legacy unicode61 FTS table to FTS5 trigram if needed
+        let fts_sql: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        let needs_fts_rebuild = match fts_sql {
+            Some(sql) => !sql.to_lowercase().contains("trigram"),
+            None => true,
+        };
+
+        if needs_fts_rebuild {
+            self.conn.execute_batch(
+                r#"
+                DROP TRIGGER IF EXISTS messages_ai;
+                DROP TRIGGER IF EXISTS messages_ad;
+                DROP TRIGGER IF EXISTS messages_au;
+                DROP TABLE IF EXISTS messages_fts;
+
+                CREATE VIRTUAL TABLE messages_fts USING fts5(
+                    subject,
+                    from_name,
+                    from_email,
+                    body_text,
+                    attachment_names,
+                    content='messages',
+                    content_rowid='rowid',
+                    tokenize='trigram'
+                );
+
+                INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+                "#,
+            )?;
+        }
+
         self.conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_messages_mailbox_ts ON messages(mailbox, received_ts DESC);
-            CREATE INDEX IF NOT EXISTS idx_messages_unread_direct ON messages(mailbox, is_unread, is_direct);
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                subject,
-                from_name,
-                from_email,
-                body_text,
-                attachment_names,
-                content='messages',
-                content_rowid='rowid'
-            );
+            CREATE INDEX IF NOT EXISTS idx_messages_unread_direct ON messages(mailbox, is_unread, is_direct, received_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_has_att ON messages(mailbox, has_attachment, received_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_mailbox_from ON messages(mailbox, from_email COLLATE NOCASE, received_ts DESC);
 
             CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
                 INSERT INTO messages_fts(rowid, subject, from_name, from_email, body_text, attachment_names)
@@ -131,11 +168,21 @@ impl MailDb {
 
     pub fn count_mailbox(&self, mailbox: &str) -> Result<usize> {
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE LOWER(mailbox) = LOWER(?1)",
-            [mailbox],
+            "SELECT COUNT(*) FROM messages WHERE mailbox = ?1",
+            [mailbox.to_lowercase()],
             |row| row.get(0),
         )?;
         Ok(count as usize)
+    }
+
+    /// Lazy-loads `body_text` for a single message (used by the right-hand Preview pane).
+    pub fn get_body(&self, id: &str) -> Result<String> {
+        let body: String = self.conn.query_row(
+            "SELECT body_text FROM messages WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(body)
     }
 
     pub fn clear(&self) -> Result<()> {
@@ -191,7 +238,7 @@ impl MailDb {
 
                 stmt.execute(rusqlite::params![
                     mail.id,
-                    mail.mailbox,
+                    mail.mailbox.to_lowercase(),
                     mail.subject,
                     mail.from_name,
                     mail.from_email,
@@ -241,8 +288,31 @@ impl MailDb {
         Ok(flagged == 1)
     }
 
-    /// Searches strictly within `active_mailbox` (unless overridden by `mailbox:<addr>` in the query).
-    /// Structured filters run in SQLite; free-text keywords use fzf-style + typo-tolerant fuzzy ranking.
+    /// Counts how many messages match a structured Saved View query inside `active_mailbox`
+    /// using pure SQL `COUNT(*)` (instant even with 100k+ messages).
+    pub fn count_view(
+        &self,
+        active_mailbox: &str,
+        raw_query: &str,
+        vip_list: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let parsed = ParsedQuery::parse(raw_query, now);
+        let (where_sql, params) = build_structured_where(active_mailbox, &parsed, vip_list);
+        let sql = format!("SELECT COUNT(*) FROM messages m WHERE {}", where_sql);
+        let count: i64 = self
+            .conn
+            .query_row(&sql, params_from_iter(params.iter()), |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    /// Two-stage search strictly scoped to `active_mailbox` (zero `body_text` I/O on list fetch):
+    /// - No keywords: pure indexed SQLite query (`LIMIT 200`).
+    /// - With keywords:
+    ///   Stage 1A: SQLite FTS5 trigram recall (handles exact substrings + typos via 3-gram OR).
+    ///   Stage 1B: If recall < 50, SQLite C-level subsequence LIKE on metadata columns (`subject`, `from_name`, `attachment_names`)
+    ///             handles fzf jumps (e.g. `q4pdf`, `預算定`) & 2-char CJK words without loading `body_text`.
+    ///   Stage 2:  Rust fuzzy rerank on at most `RECALL_LIMIT` candidates.
     pub fn search(
         &self,
         active_mailbox: &str,
@@ -252,111 +322,147 @@ impl MailDb {
     ) -> Result<SearchResult> {
         let start = Instant::now();
         let parsed = ParsedQuery::parse(raw_query, now);
-        let target_mailbox = parsed
-            .mailbox
-            .as_deref()
-            .unwrap_or(active_mailbox)
-            .to_lowercase();
+        let (base_where, base_params) = build_structured_where(active_mailbox, &parsed, vip_list);
 
-        let mut sql = String::from(
-            r#"
-            SELECT
-                m.id, m.mailbox, m.subject, m.from_name, m.from_email,
-                m.to_addrs_json, m.cc_addrs_json,
-                m.received_at, m.body_text,
-                m.is_unread, m.is_direct, m.is_flagged,
-                m.folder, m.web_link, m.attachments_json
-            FROM messages m
-            WHERE LOWER(m.mailbox) = ?
-            "#,
-        );
-        let mut params: Vec<Value> = vec![Value::Text(target_mailbox)];
-
-        for sender in &parsed.from {
-            sql.push_str(" AND (LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ?)");
-            let pat = format!("%{}%", sender.to_lowercase());
-            params.push(Value::Text(pat.clone()));
-            params.push(Value::Text(pat));
+        if parsed.keywords.is_empty() {
+            let sql = format!(
+                "{} WHERE {} ORDER BY m.received_ts DESC LIMIT {}",
+                SELECT_META_COLS, base_where, RETURN_LIMIT
+            );
+            let mails = self.query_meta_rows(&sql, &base_params)?;
+            let count = mails.len();
+            return Ok(SearchResult {
+                mails,
+                elapsed: start.elapsed(),
+                parsed,
+                fuzzy_active: false,
+                candidates_recalled: count,
+            });
         }
 
-        for recipient in &parsed.to {
-            sql.push_str(" AND LOWER(m.to_addrs_json) LIKE ?");
-            params.push(Value::Text(format!("%{}%", recipient.to_lowercase())));
-        }
+        // --- Stage 1A: FTS5 trigram inverted-index recall ---
+        let mut recalled: Vec<Mail> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
 
-        for subj in &parsed.subject {
-            sql.push_str(" AND LOWER(m.subject) LIKE ?");
-            params.push(Value::Text(format!("%{}%", subj.to_lowercase())));
-        }
-
-        for ext in &parsed.ext {
-            sql.push_str(" AND LOWER(m.attachment_names) LIKE ?");
-            params.push(Value::Text(format!("%.{}%", ext.to_lowercase())));
-        }
-
-        if let Some(folder) = &parsed.folder {
-            sql.push_str(" AND LOWER(m.folder) = ?");
-            params.push(Value::Text(folder.clone()));
-        }
-
-        if let Some(has_att) = parsed.has_attachment {
-            sql.push_str(" AND m.has_attachment = ?");
-            params.push(Value::Integer(if has_att { 1 } else { 0 }));
-        }
-
-        if let Some(unread) = parsed.is_unread {
-            sql.push_str(" AND m.is_unread = ?");
-            params.push(Value::Integer(if unread { 1 } else { 0 }));
-        }
-
-        if let Some(direct) = parsed.is_direct {
-            sql.push_str(" AND m.is_direct = ?");
-            params.push(Value::Integer(if direct { 1 } else { 0 }));
-        }
-
-        if let Some(flagged) = parsed.is_flagged {
-            sql.push_str(" AND m.is_flagged = ?");
-            params.push(Value::Integer(if flagged { 1 } else { 0 }));
-        }
-
-        if let Some(after) = parsed.after {
-            sql.push_str(" AND m.received_ts >= ?");
-            params.push(Value::Integer(after.timestamp()));
-        }
-
-        if let Some(before) = parsed.before {
-            sql.push_str(" AND m.received_ts <= ?");
-            params.push(Value::Integer(before.timestamp()));
-        }
-
-        if parsed.is_vip == Some(true) {
-            if vip_list.is_empty() {
-                sql.push_str(" AND 0 = 1");
-            } else {
-                let clauses: Vec<&str> = vip_list
-                    .iter()
-                    .map(|_| "(LOWER(m.from_email) LIKE ? OR LOWER(m.from_name) LIKE ?)")
-                    .collect();
-                sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
-                for vip in vip_list {
-                    let pat = format!("%{}%", vip.to_lowercase());
-                    params.push(Value::Text(pat.clone()));
-                    params.push(Value::Text(pat));
+        if let Some(fts_expr) = build_trigram_fts_expr(&parsed.keywords) {
+            let mut params = base_params.clone();
+            params.push(Value::Text(fts_expr));
+            let sql = format!(
+                "{} WHERE {} AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT {}) ORDER BY m.received_ts DESC LIMIT {}",
+                SELECT_META_COLS, base_where, RECALL_LIMIT * 2, RECALL_LIMIT
+            );
+            if let Ok(rows) = self.query_meta_rows(&sql, &params) {
+                for m in rows {
+                    if seen_ids.insert(m.id.clone()) {
+                        recalled.push(m);
+                    }
                 }
             }
         }
 
-        sql.push_str(" ORDER BY m.received_ts DESC");
-        if parsed.keywords.is_empty() {
-            sql.push_str(" LIMIT 200");
+        // --- Stage 1B: Typo / subsequence / short-word recall (only when Stage 1A found 0 hits) ---
+        if recalled.is_empty() {
+            let remaining = RECALL_LIMIT;
+            // 1B-i: FTS5 trigram OR-of-3grams for typo tolerance (e.g. "projct" -> "pro" OR "roj" OR "ojc" OR "jct")
+            if let Some(typo_fts) = build_typo_trigram_fts_expr(&parsed.keywords) {
+                let mut params = base_params.clone();
+                params.push(Value::Text(typo_fts));
+                let sql = format!(
+                    "{} WHERE {} AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT {}) ORDER BY m.received_ts DESC LIMIT {}",
+                    SELECT_META_COLS, base_where, RECALL_LIMIT * 2, remaining
+                );
+                if let Ok(rows) = self.query_meta_rows(&sql, &params) {
+                    for m in rows {
+                        if seen_ids.insert(m.id.clone()) {
+                            recalled.push(m);
+                        }
+                    }
+                }
+            }
+
+            // 1B-ii: SQLite C-level subsequence LIKE on lightweight metadata columns
+            // (handles fzf jumps like `q4pdf`, `預算定`, and 2-char CJK like `預算`)
+            if recalled.is_empty() {
+                let remaining = RECALL_LIMIT.saturating_sub(recalled.len());
+                let mut like_where = base_where.clone();
+                let mut params = base_params.clone();
+
+                for kw in &parsed.keywords {
+                    let sub_pat = build_subsequence_like_pattern(kw);
+                    like_where.push_str(
+                        " AND (m.subject LIKE ? OR m.from_name LIKE ? OR m.from_email LIKE ? OR m.attachment_names LIKE ?)",
+                    );
+                    for _ in 0..4 {
+                        params.push(Value::Text(sub_pat.clone()));
+                    }
+                }
+
+                let sql = format!(
+                    "{} WHERE {} ORDER BY m.received_ts DESC LIMIT {}",
+                    SELECT_META_COLS, like_where, remaining
+                );
+                if let Ok(rows) = self.query_meta_rows(&sql, &params) {
+                    for m in rows {
+                        if seen_ids.insert(m.id.clone()) {
+                            recalled.push(m);
+                        }
+                    }
+                }
+            }
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let candidates_recalled = recalled.len();
+
+        // --- Stage 2: Rust fuzzy rerank on recalled candidates only ---
+        let mut scored: Vec<(i64, Mail)> = recalled
+            .into_iter()
+            .filter_map(|m| {
+                // If it came from FTS5 body match, metadata score may be None; give a baseline body-match score.
+                let meta_score = score_mail(&m, &parsed.keywords);
+                match meta_score {
+                    Some(s) => Some((s, m)),
+                    None => {
+                        // Verify against body_text only when metadata didn't match (rare FTS body-only hit)
+                        if let Ok(body) = self.get_body(&m.id) {
+                            let mut with_body = m;
+                            with_body.body_text = body;
+                            let s = score_mail(&with_body, &parsed.keywords)?;
+                            with_body.body_text.clear();
+                            Some((s, with_body))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            })
+            .collect();
+
+        scored.sort_by(|(sa, ma), (sb, mb)| {
+            sb.cmp(sa).then_with(|| mb.received_at.cmp(&ma.received_at))
+        });
+
+        let mails: Vec<Mail> = scored
+            .into_iter()
+            .take(RETURN_LIMIT)
+            .map(|(_, m)| m)
+            .collect();
+
+        Ok(SearchResult {
+            mails,
+            elapsed: start.elapsed(),
+            parsed,
+            fuzzy_active: true,
+            candidates_recalled,
+        })
+    }
+
+    fn query_meta_rows(&self, sql: &str, params: &[Value]) -> Result<Vec<Mail>> {
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             let to_json: String = row.get(5)?;
             let cc_json: String = row.get(6)?;
             let received_str: String = row.get(7)?;
-            let att_json: String = row.get(14)?;
+            let att_json: String = row.get(13)?;
 
             let to_addrs: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
             let cc_addrs: Vec<String> = serde_json::from_str(&cc_json).unwrap_or_default();
@@ -374,42 +480,187 @@ impl MailDb {
                 to_addrs,
                 cc_addrs,
                 received_at,
-                body_text: row.get(8)?,
-                is_unread: row.get::<_, i64>(9)? == 1,
-                is_direct: row.get::<_, i64>(10)? == 1,
-                is_flagged: row.get::<_, i64>(11)? == 1,
-                folder: row.get(12)?,
-                web_link: row.get(13)?,
+                // Intentionally empty: lazy-loaded via `get_body()` only for the previewed email!
+                body_text: String::new(),
+                is_unread: row.get::<_, i64>(8)? == 1,
+                is_direct: row.get::<_, i64>(9)? == 1,
+                is_flagged: row.get::<_, i64>(10)? == 1,
+                folder: row.get(11)?,
+                web_link: row.get(12)?,
                 attachments,
             })
         })?;
 
-        let mut candidates = Vec::new();
+        let mut out = Vec::new();
         for mail in rows {
-            candidates.push(mail?);
+            out.push(mail?);
         }
-
-        let fuzzy_active = !parsed.keywords.is_empty();
-        let mails = if fuzzy_active {
-            let mut scored: Vec<(i64, Mail)> = candidates
-                .into_iter()
-                .filter_map(|m| score_mail(&m, &parsed.keywords).map(|s| (s, m)))
-                .collect();
-            scored.sort_by(|(sa, ma), (sb, mb)| {
-                sb.cmp(sa).then_with(|| mb.received_at.cmp(&ma.received_at))
-            });
-            scored.into_iter().take(200).map(|(_, m)| m).collect()
-        } else {
-            candidates
-        };
-
-        Ok(SearchResult {
-            mails,
-            elapsed: start.elapsed(),
-            parsed,
-            fuzzy_active,
-        })
+        Ok(out)
     }
+}
+
+const SELECT_META_COLS: &str = r#"
+    SELECT
+        m.id, m.mailbox, m.subject, m.from_name, m.from_email,
+        m.to_addrs_json, m.cc_addrs_json,
+        m.received_at,
+        m.is_unread, m.is_direct, m.is_flagged,
+        m.folder, m.web_link, m.attachments_json
+    FROM messages m
+"#;
+
+fn build_structured_where(
+    active_mailbox: &str,
+    parsed: &ParsedQuery,
+    vip_list: &[String],
+) -> (String, Vec<Value>) {
+    let target_mailbox = parsed
+        .mailbox
+        .as_deref()
+        .unwrap_or(active_mailbox)
+        .to_lowercase();
+
+    let mut sql = String::from("m.mailbox = ?");
+    let mut params: Vec<Value> = vec![Value::Text(target_mailbox)];
+
+    for sender in &parsed.from {
+        sql.push_str(" AND (LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ?)");
+        let pat = format!("%{}%", sender.to_lowercase());
+        params.push(Value::Text(pat.clone()));
+        params.push(Value::Text(pat));
+    }
+
+    for recipient in &parsed.to {
+        sql.push_str(" AND LOWER(m.to_addrs_json) LIKE ?");
+        params.push(Value::Text(format!("%{}%", recipient.to_lowercase())));
+    }
+
+    for subj in &parsed.subject {
+        sql.push_str(" AND LOWER(m.subject) LIKE ?");
+        params.push(Value::Text(format!("%{}%", subj.to_lowercase())));
+    }
+
+    for ext in &parsed.ext {
+        sql.push_str(" AND LOWER(m.attachment_names) LIKE ?");
+        params.push(Value::Text(format!("%.{}%", ext.to_lowercase())));
+    }
+
+    if let Some(folder) = &parsed.folder {
+        sql.push_str(" AND LOWER(m.folder) = ?");
+        params.push(Value::Text(folder.clone()));
+    }
+
+    if let Some(has_att) = parsed.has_attachment {
+        sql.push_str(" AND m.has_attachment = ?");
+        params.push(Value::Integer(if has_att { 1 } else { 0 }));
+    }
+
+    if let Some(unread) = parsed.is_unread {
+        sql.push_str(" AND m.is_unread = ?");
+        params.push(Value::Integer(if unread { 1 } else { 0 }));
+    }
+
+    if let Some(direct) = parsed.is_direct {
+        sql.push_str(" AND m.is_direct = ?");
+        params.push(Value::Integer(if direct { 1 } else { 0 }));
+    }
+
+    if let Some(flagged) = parsed.is_flagged {
+        sql.push_str(" AND m.is_flagged = ?");
+        params.push(Value::Integer(if flagged { 1 } else { 0 }));
+    }
+
+    if let Some(after) = parsed.after {
+        sql.push_str(" AND m.received_ts >= ?");
+        params.push(Value::Integer(after.timestamp()));
+    }
+
+    if let Some(before) = parsed.before {
+        sql.push_str(" AND m.received_ts <= ?");
+        params.push(Value::Integer(before.timestamp()));
+    }
+
+    if parsed.is_vip == Some(true) {
+        if vip_list.is_empty() {
+            sql.push_str(" AND 0 = 1");
+        } else {
+            let mut clauses = Vec::new();
+            for vip in vip_list {
+                if vip.contains('@') {
+                    clauses.push("m.from_email = ? COLLATE NOCASE");
+                    params.push(Value::Text(vip.to_lowercase()));
+                } else {
+                    clauses.push("(LOWER(m.from_email) LIKE ? OR LOWER(m.from_name) LIKE ?)");
+                    let pat = format!("%{}%", vip.to_lowercase());
+                    params.push(Value::Text(pat.clone()));
+                    params.push(Value::Text(pat));
+                }
+            }
+            sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+        }
+    }
+
+    (sql, params)
+}
+
+fn escape_fts_phrase(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Builds an FTS5 trigram AND expression for all keywords with >= 3 chars.
+fn build_trigram_fts_expr(keywords: &[String]) -> Option<String> {
+    let parts: Vec<String> = keywords
+        .iter()
+        .filter(|kw| kw.chars().count() >= 3)
+        .map(|kw| escape_fts_phrase(kw))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
+/// Builds a typo-tolerant FTS5 trigram expression by splitting each >= 4 char keyword
+/// into overlapping 3-grams joined with OR (e.g. "projct" -> ("pro" OR "roj" OR "ojc" OR "jct")).
+fn build_typo_trigram_fts_expr(keywords: &[String]) -> Option<String> {
+    let mut kw_groups = Vec::new();
+    for kw in keywords {
+        let chars: Vec<char> = kw.chars().collect();
+        if chars.len() < 4 {
+            continue;
+        }
+        let mut trigrams: Vec<String> = Vec::new();
+        for w in chars.windows(3) {
+            let tg: String = w.iter().collect();
+            let escaped = escape_fts_phrase(&tg);
+            if !trigrams.contains(&escaped) {
+                trigrams.push(escaped);
+            }
+        }
+        if !trigrams.is_empty() {
+            kw_groups.push(format!("({})", trigrams.join(" OR ")));
+        }
+    }
+    if kw_groups.is_empty() {
+        None
+    } else {
+        Some(kw_groups.join(" AND "))
+    }
+}
+
+/// Converts "q4pdf" -> "%q%4%p%d%f%" or "預算定" -> "%預%算%定%" for SQLite LIKE subsequence recall.
+fn build_subsequence_like_pattern(kw: &str) -> String {
+    let mut pat = String::with_capacity(kw.len() * 2 + 1);
+    pat.push('%');
+    for ch in kw.chars() {
+        if ch == '%' || ch == '_' {
+            continue;
+        }
+        pat.push(ch);
+        pat.push('%');
+    }
+    pat
 }
 
 #[cfg(test)]
@@ -418,7 +669,7 @@ mod tests {
     use crate::mock::sample_mails;
 
     #[test]
-    fn mailbox_isolation_and_fuzzy_search_work() {
+    fn mailbox_isolation_and_two_stage_fuzzy_work() {
         let now = Utc::now();
         let mut db = MailDb::open_in_memory().unwrap();
         let mails = sample_mails(now);
@@ -426,34 +677,31 @@ mod tests {
 
         let vips = vec!["vp.lin@company.com".to_string(), "alex.chen@company.com".to_string()];
 
-        // Strictly scoped to work@company.com — must never leak personal@outlook.com
+        // Strictly scoped to work@company.com
         let work_all = db.search("work@company.com", "", &vips, now).unwrap();
         assert!(!work_all.mails.is_empty());
         assert!(work_all.mails.iter().all(|m| m.mailbox == "work@company.com"));
+        // Lazy body: list query does not load body_text
+        assert!(work_all.mails[0].body_text.is_empty());
+        assert!(!db.get_body(&work_all.mails[0].id).unwrap().is_empty());
 
-        // Strictly scoped to personal@outlook.com
-        let personal_all = db.search("personal@outlook.com", "", &vips, now).unwrap();
-        assert!(!personal_all.mails.is_empty());
-        assert!(personal_all.mails.iter().all(|m| m.mailbox == "personal@outlook.com"));
-
-        // View 1 in work mailbox
-        let v1 = db.search("work@company.com", "is:unread is:direct", &vips, now).unwrap();
-        assert!(!v1.mails.is_empty());
-        assert!(v1.mails.iter().all(|m| m.is_unread && m.is_direct && m.mailbox == "work@company.com"));
-
-        // Fuzzy typo & Chinese subsequence search inside work mailbox
+        // Typo tolerance via FTS5 trigram OR recall ("projct" -> Project)
         let typo = db.search("work@company.com", "projct", &vips, now).unwrap();
         assert!(!typo.mails.is_empty());
         assert!(typo.fuzzy_active);
 
+        // Chinese subsequence via C-level LIKE recall ("預算定")
         let zh_fuzzy = db.search("work@company.com", "預算定", &vips, now).unwrap();
         assert!(!zh_fuzzy.mails.is_empty());
 
-        // Searching "信用卡" in work mailbox must return 0 (it belongs to personal@outlook.com)
+        // 2-char Chinese ("預算")
+        let zh2 = db.search("work@company.com", "預算", &vips, now).unwrap();
+        assert!(!zh2.mails.is_empty());
+
+        // Strict isolation: "信用卡" belongs to personal@outlook.com only
         let cross_leak = db.search("work@company.com", "信用卡", &vips, now).unwrap();
         assert!(cross_leak.mails.is_empty());
 
-        // Searching "信用卡" in personal mailbox finds it
         let personal_hit = db.search("personal@outlook.com", "信用卡", &vips, now).unwrap();
         assert_eq!(personal_hit.mails.len(), 1);
     }

@@ -94,15 +94,25 @@ impl App {
         self.total_in_mailbox = self.db.count_mailbox(&self.active_mailbox)?;
         self.view_counts.clear();
         for view in &self.config.views {
-            let res = self.db.search(
+            let cnt = self.db.count_view(
                 &self.active_mailbox,
                 &view.query,
                 &self.config.vip_contacts,
                 now,
             )?;
-            self.view_counts.push((view.key, res.mails.len()));
+            self.view_counts.push((view.key, cnt));
         }
         Ok(())
+    }
+
+    pub fn load_selected_body(&mut self) {
+        if let Some(mail) = self.mails.get_mut(self.selected) {
+            if mail.body_text.is_empty() {
+                if let Ok(body) = self.db.get_body(&mail.id) {
+                    mail.body_text = body;
+                }
+            }
+        }
     }
 
     pub fn run_search(&mut self) -> Result<()> {
@@ -123,6 +133,7 @@ impl App {
             self.selected = self.mails.len() - 1;
         }
         self.preview_scroll = 0;
+        self.load_selected_body();
         Ok(())
     }
 
@@ -200,12 +211,14 @@ impl App {
                 if !self.mails.is_empty() && self.selected + 1 < self.mails.len() {
                     self.selected += 1;
                     self.preview_scroll = 0;
+                    self.load_selected_body();
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 if self.selected > 0 {
                     self.selected -= 1;
                     self.preview_scroll = 0;
+                    self.load_selected_body();
                 }
             }
             KeyCode::Char('J') | KeyCode::PageDown => {
@@ -217,11 +230,13 @@ impl App {
             KeyCode::Char('g') => {
                 self.selected = 0;
                 self.preview_scroll = 0;
+                self.load_selected_body();
             }
             KeyCode::Char('G') => {
                 if !self.mails.is_empty() {
                     self.selected = self.mails.len() - 1;
                     self.preview_scroll = 0;
+                    self.load_selected_body();
                 }
             }
             KeyCode::Char('d') => {

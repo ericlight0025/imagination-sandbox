@@ -68,6 +68,12 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         top: usize,
     },
+    /// Benchmark search latency against N synthetic emails (default: 50,000)
+    Bench {
+        /// Number of emails to generate into a temporary benchmark DB
+        #[arg(long, default_value_t = 50_000)]
+        count: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -80,6 +86,9 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| cfg.default_mailbox.clone());
 
     match cli.command.unwrap_or(Commands::Tui) {
+        Commands::Bench { count } => {
+            run_benchmark(count, &cfg.vip_contacts)?;
+        }
         Commands::Seed => {
             db.clear()?;
             let samples = sample_mails(Utc::now());
@@ -115,11 +124,12 @@ fn main() -> Result<()> {
             } else {
                 let mode = if res.fuzzy_active { "Fuzzy" } else { "Exact" };
                 println!(
-                    "[Mailbox: {}] Found {} mails in {:.2}ms ({} · query: {:?})\n",
+                    "[Mailbox: {}] Found {} mails in {:.2}ms ({} · recalled {} · query: {:?})\n",
                     target_mailbox,
                     res.mails.len(),
                     res.elapsed.as_secs_f64() * 1000.0,
                     mode,
+                    res.candidates_recalled,
                     query
                 );
                 for mail in res.mails {
@@ -146,6 +156,124 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn run_benchmark(count: usize, vip_contacts: &[String]) -> Result<()> {
+    use std::time::Instant;
+    use chrono::Duration as ChronoDuration;
+    use crate::model::{Attachment, Mail};
+
+    let bench_path = std::env::temp_dir().join("outlook_tui_bench_50k.db");
+    let _ = std::fs::remove_file(&bench_path);
+    let mut db = MailDb::open(&bench_path)?;
+    let now = Utc::now();
+
+    println!("Generating & indexing {} emails into {:?} ...", count, bench_path);
+    let t_insert = Instant::now();
+
+    let senders = [
+        ("Alice Lin", "alice.lin@company.com"),
+        ("Bob Chang", "bob.chang@company.com"),
+        ("HR Announce", "hr-announce@company.com"),
+        ("GitHub Bot", "notifications@github.com"),
+        ("Finance Ops", "finance-ops@company.com"),
+        ("Jira Alerts", "jira@company.com"),
+    ];
+    let subjects = [
+        "Weekly Sync Notes & Sprint Backlog",
+        "部署排程通知：Production Release Window",
+        "客戶回饋整理與下一版需求評估",
+        "每月例行系統監控與資安掃描報告",
+        "CI/CD Pipeline Build Summary",
+        "採購單與發票核銷進度追蹤",
+    ];
+
+    let mut batch = Vec::with_capacity(5000);
+    // Seed the realistic golden samples first
+    batch.extend(sample_mails(now));
+
+    for i in 0..count {
+        let (sname, semail) = senders[i % senders.len()];
+        let subj = format!("{} #{}", subjects[i % subjects.len()], i);
+        let is_direct = i % 10 == 0;
+        let is_unread = i % 25 == 0;
+        let has_att = i % 8 == 0;
+        let days_ago = (i % 365) as i64;
+        batch.push(Mail {
+            id: format!("bench-{:06}", i),
+            mailbox: "work@company.com".to_string(),
+            subject: subj,
+            from_name: sname.to_string(),
+            from_email: semail.to_string(),
+            to_addrs: vec![if is_direct { "work@company.com" } else { "all-staff@company.com" }.to_string()],
+            cc_addrs: vec![],
+            received_at: now - ChronoDuration::days(days_ago) - ChronoDuration::minutes((i % 1440) as i64),
+            body_text: format!(
+                "Message #{}: routine enterprise email body with status updates, ticket references, and meeting notes for team review.",
+                i
+            ),
+            is_unread,
+            is_direct,
+            is_flagged: i % 100 == 0,
+            folder: "inbox".to_string(),
+            web_link: format!("https://outlook.office.com/mail/id/bench-{:06}", i),
+            attachments: if has_att {
+                vec![Attachment {
+                    name: format!("report_{:05}.pdf", i),
+                    size_bytes: 256_000,
+                    content_type: "application/pdf".to_string(),
+                }]
+            } else {
+                vec![]
+            },
+        });
+        if batch.len() >= 5000 {
+            db.upsert_many(&batch)?;
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        db.upsert_many(&batch)?;
+    }
+
+    let insert_secs = t_insert.elapsed().as_secs_f64();
+    let total = db.count_mailbox("work@company.com")?;
+    println!("Indexed {} emails in {:.2}s\n", total, insert_secs);
+
+    let cases = [
+        ("View 1: 只寄給我(未讀)", "is:unread is:direct"),
+        ("View 2: 近7天附件", "has:attachment after:7d"),
+        ("View 3: 主管 / VIP", "is:vip"),
+        ("精準英文 (FTS5 trigram)", "Project Timeline"),
+        ("拼錯字模糊 (3-gram OR)", "projct"),
+        ("中文跳字模糊 (LIKE)", "預算定"),
+        ("2字中文 (LIKE)", "預算"),
+        ("附件跳字 (LIKE)", "q4pdf"),
+    ];
+
+    println!("{:<28} | {:>8} | {:>9} | {:>8}", "Query", "Time", "Recalled", "Returned");
+    println!("{}", "-".repeat(64));
+    for (label, q) in cases {
+        let res = db.search("work@company.com", q, vip_contacts, now)?;
+        println!(
+            "{:<28} | {:>6.2}ms | {:>9} | {:>8}",
+            label,
+            res.elapsed.as_secs_f64() * 1000.0,
+            res.candidates_recalled,
+            res.mails.len()
+        );
+    }
+
+    let t_body = Instant::now();
+    let body = db.get_body("msg-001")?;
+    println!(
+        "\nLazy preview get_body(\"msg-001\"): {:.3}ms ({} bytes)",
+        t_body.elapsed().as_secs_f64() * 1000.0,
+        body.len()
+    );
+
+    let _ = std::fs::remove_file(&bench_path);
     Ok(())
 }
 

@@ -57,3 +57,15 @@ cargo run -- seed
 | `y` | 匯出 Markdown 至 `exports/<id>.md` |
 | `o` | 顯示原信 Outlook Web 連結 |
 | `q` | 離開 |
+
+## 效能架構與 50,000 封信壓測
+
+- **Rayon 多核心記憶體索引（`MemIndex`）**：將單一信箱輕量 metadata 常駐記憶體（5 萬封約 15 MB），搭配零 heap 配置的 stack Damerau-Levenshtein 與字母位元遮罩預篩。
+- **單封內文懶載入（Lazy Body）**：列表查詢完全不讀 `body_text`，右側預覽時才向 SQLite 單筆撈取（`< 0.1ms`）。
+- **Multi-Query 平行查詢**：支援一次並行計算全部 Saved Views 計數或多組查詢。
+
+```bash
+# 自行執行 50,000 封信壓測（SQLite vs Rayon 多核心記憶體索引 + Multi-Query）
+cargo run --release -- bench --count 50000
+```
+

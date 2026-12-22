@@ -318,3 +318,44 @@ fn matches_structured(
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_saved_views;
+    use crate::mock::sample_mails;
+
+    #[test]
+    fn mem_index_search_multi_and_count_views_work() {
+        let now = Utc::now();
+        let work_mails: Vec<Mail> = sample_mails(now)
+            .into_iter()
+            .filter(|m| m.mailbox == "work@company.com")
+            .collect();
+        let index = MemIndex::build("work@company.com".to_string(), work_mails);
+        let vips = vec![
+            "vp.lin@company.com".to_string(),
+            "alex.chen@company.com".to_string(),
+            "director.wu@company.com".to_string(),
+        ];
+
+        // Parallel Saved Views counts
+        let views = default_saved_views();
+        let counts = index.count_views(&views, &vips, now);
+        assert_eq!(counts[0], ('0', 10));
+        assert_eq!(counts[1].0, '1');
+        assert!(counts[1].1 >= 3);
+        assert_eq!(counts[3], ('3', 4));
+
+        // Parallel Multi-Query batch
+        let queries = ["is:unread is:direct", "projct", "預算定", "q4pdf", "信用卡"];
+        let (results, _elapsed) = index.search_multi(&queries, &vips, now);
+        assert_eq!(results.len(), 5);
+        assert!(!results[0].mails.is_empty());
+        assert_eq!(results[1].mails.len(), 1); // typo "projct"
+        assert_eq!(results[2].mails.len(), 1); // Chinese subsequence "預算定"
+        assert_eq!(results[3].mails.len(), 1); // attachment subsequence "q4pdf"
+        assert!(results[4].mails.is_empty());  // strict mailbox isolation ("信用卡" is personal)
+    }
+}
+

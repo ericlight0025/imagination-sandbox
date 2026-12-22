@@ -109,7 +109,7 @@ impl Mail {
         if !self.web_link.is_empty() {
             md.push_str(&format!("- **Outlook:** {}\n", self.web_link));
         }
-        md.push_str("\n");
+        md.push('\n');
         md.push_str(&body);
         if !self.attachments.is_empty() {
             md.push_str("\n\n### Attachments\n");

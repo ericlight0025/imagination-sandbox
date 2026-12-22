@@ -34,6 +34,15 @@ impl MailDb {
             }
         }
         let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
         let db = Self { conn };
         db.init_schema()?;
         Ok(db)
@@ -322,7 +331,7 @@ impl MailDb {
     /// - With keywords:
     ///   Stage 1A: SQLite FTS5 trigram recall (handles exact substrings + typos via 3-gram OR).
     ///   Stage 1B: If recall < 50, SQLite C-level subsequence LIKE on metadata columns (`subject`, `from_name`, `attachment_names`)
-    ///             handles fzf jumps (e.g. `q4pdf`, `預算定`) & 2-char CJK words without loading `body_text`.
+    ///   handles fzf jumps (e.g. `q4pdf`, `預算定`) & 2-char CJK words without loading `body_text`.
     ///   Stage 2:  Rust fuzzy rerank on at most `RECALL_LIMIT` candidates.
     pub fn search(
         &self,

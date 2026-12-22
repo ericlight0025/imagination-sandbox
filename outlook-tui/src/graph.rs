@@ -105,6 +105,17 @@ impl GraphClient {
             &self.config.tenant_id
         };
 
+        if tenant.contains("..")
+            || !tenant
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        {
+            return Err(anyhow!(
+                "不合法的 tenant_id：{:?}（僅允許英數字與 . _ -）",
+                tenant
+            ));
+        }
+
         let device_url = format!(
             "https://login.microsoftonline.com/{}/oauth2/v2.0/devicecode",
             tenant

@@ -185,6 +185,16 @@ impl MailDb {
         Ok(body)
     }
 
+    /// Streams all lightweight metadata rows (zero `body_text` I/O) for one mailbox
+    /// to build the in-memory parallel `MemIndex`.
+    pub fn load_mailbox_meta(&self, mailbox: &str) -> Result<Vec<Mail>> {
+        let sql = format!(
+            "{} WHERE m.mailbox = ? ORDER BY m.received_ts DESC",
+            SELECT_META_COLS
+        );
+        self.query_meta_rows(&sql, &[Value::Text(mailbox.to_lowercase())])
+    }
+
     pub fn clear(&self) -> Result<()> {
         self.conn.execute("DELETE FROM messages", [])?;
         Ok(())
@@ -290,6 +300,7 @@ impl MailDb {
 
     /// Counts how many messages match a structured Saved View query inside `active_mailbox`
     /// using pure SQL `COUNT(*)` (instant even with 100k+ messages).
+    #[allow(dead_code)]
     pub fn count_view(
         &self,
         active_mailbox: &str,

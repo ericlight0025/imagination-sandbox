@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Config;
 use crate::db::MailDb;
+use crate::mem_index::MemIndex;
 use crate::model::Mail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum InputMode {
 pub struct App {
     pub config: Config,
     pub db: MailDb,
+    pub index: MemIndex,
     pub mode: InputMode,
     pub active_mailbox: String,
     pub active_view_key: Option<char>,
@@ -40,10 +42,13 @@ impl App {
         let active_mailbox = initial_mailbox
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| config.default_mailbox.clone());
+        let meta = db.load_mailbox_meta(&active_mailbox)?;
+        let index = MemIndex::build(active_mailbox.clone(), meta);
 
         let mut app = Self {
             config,
             db,
+            index,
             mode: InputMode::Normal,
             active_mailbox,
             active_view_key: Some('0'),
@@ -81,6 +86,8 @@ impl App {
             .unwrap_or(0);
         let next_idx = (cur_idx + 1) % self.config.mailboxes.len();
         self.active_mailbox = self.config.mailboxes[next_idx].clone();
+        let meta = self.db.load_mailbox_meta(&self.active_mailbox)?;
+        self.index = MemIndex::build(self.active_mailbox.clone(), meta);
         self.selected = 0;
         self.preview_scroll = 0;
         self.refresh_counts()?;
@@ -91,17 +98,10 @@ impl App {
 
     pub fn refresh_counts(&mut self) -> Result<()> {
         let now = Utc::now();
-        self.total_in_mailbox = self.db.count_mailbox(&self.active_mailbox)?;
-        self.view_counts.clear();
-        for view in &self.config.views {
-            let cnt = self.db.count_view(
-                &self.active_mailbox,
-                &view.query,
-                &self.config.vip_contacts,
-                now,
-            )?;
-            self.view_counts.push((view.key, cnt));
-        }
+        self.total_in_mailbox = self.index.len();
+        self.view_counts = self
+            .index
+            .count_views(&self.config.views, &self.config.vip_contacts, now);
         Ok(())
     }
 
@@ -117,12 +117,9 @@ impl App {
 
     pub fn run_search(&mut self) -> Result<()> {
         let now = Utc::now();
-        let res = self.db.search(
-            &self.active_mailbox,
-            &self.query,
-            &self.config.vip_contacts,
-            now,
-        )?;
+        let res = self
+            .index
+            .search(&self.query, &self.config.vip_contacts, now);
         self.mails = res.mails;
         self.last_elapsed = res.elapsed;
         self.fuzzy_active = res.fuzzy_active;
@@ -251,6 +248,7 @@ impl App {
             KeyCode::Char('u') => {
                 if let Some(id) = self.selected_mail().map(|m| m.id.clone()) {
                     let unread = self.db.toggle_unread(&id)?;
+                    self.index.set_unread(&id, unread);
                     self.refresh_counts()?;
                     self.run_search()?;
                     self.status_message = Some(if unread {
@@ -263,6 +261,7 @@ impl App {
             KeyCode::Char('f') => {
                 if let Some(id) = self.selected_mail().map(|m| m.id.clone()) {
                     let flagged = self.db.toggle_flagged(&id)?;
+                    self.index.set_flagged(&id, flagged);
                     self.refresh_counts()?;
                     self.run_search()?;
                     self.status_message = Some(if flagged {

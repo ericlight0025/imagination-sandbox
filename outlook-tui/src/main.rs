@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod fuzzy;
 mod graph;
+mod mem_index;
 mod mock;
 mod model;
 mod query;
@@ -252,23 +253,50 @@ fn run_benchmark(count: usize, vip_contacts: &[String]) -> Result<()> {
         ("附件跳字 (LIKE)", "q4pdf"),
     ];
 
-    println!("{:<28} | {:>8} | {:>9} | {:>8}", "Query", "Time", "Recalled", "Returned");
-    println!("{}", "-".repeat(64));
+    println!("{:<28} | {:>10} | {:>10} | {:>8}", "Query (50,010 mails)", "SQLite", "Rayon Mem", "Returned");
+    println!("{}", "-".repeat(66));
+
+    let t_load = Instant::now();
+    let meta = db.load_mailbox_meta("work@company.com")?;
+    let mem = crate::mem_index::MemIndex::build("work@company.com".to_string(), meta);
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
     for (label, q) in cases {
-        let res = db.search("work@company.com", q, vip_contacts, now)?;
+        let sql_res = db.search("work@company.com", q, vip_contacts, now)?;
+        let mem_res = mem.search(q, vip_contacts, now);
         println!(
-            "{:<28} | {:>6.2}ms | {:>9} | {:>8}",
+            "{:<28} | {:>8.2}ms | {:>8.2}ms | {:>8}",
             label,
-            res.elapsed.as_secs_f64() * 1000.0,
-            res.candidates_recalled,
-            res.mails.len()
+            sql_res.elapsed.as_secs_f64() * 1000.0,
+            mem_res.elapsed.as_secs_f64() * 1000.0,
+            mem_res.mails.len()
         );
     }
+
+    // Parallel Multi-Query batch (all 8 queries executed simultaneously across CPU cores)
+    let raw_queries: Vec<&str> = cases.iter().map(|(_, q)| *q).collect();
+    let (batch_res, batch_elapsed) = mem.search_multi(&raw_queries, vip_contacts, now);
+    println!(
+        "\nMulti-Query Parallel Batch (8 queries at once): {:.2}ms total ({} queries done)",
+        batch_elapsed.as_secs_f64() * 1000.0,
+        batch_res.len()
+    );
+
+    // Parallel Saved Views count (all 4 views at once)
+    let views = crate::config::default_saved_views();
+    let t_views = Instant::now();
+    let counts = mem.count_views(&views, vip_contacts, now);
+    println!(
+        "Parallel Saved Views Count (0-3 all at once):   {:.2}ms ({:?})",
+        t_views.elapsed().as_secs_f64() * 1000.0,
+        counts
+    );
+    println!("One-time MemIndex load (50k metadata):          {:.2}ms", load_ms);
 
     let t_body = Instant::now();
     let body = db.get_body("msg-001")?;
     println!(
-        "\nLazy preview get_body(\"msg-001\"): {:.3}ms ({} bytes)",
+        "Lazy preview get_body(\"msg-001\"):               {:.3}ms ({} bytes)",
         t_body.elapsed().as_secs_f64() * 1000.0,
         body.len()
     );

@@ -48,6 +48,173 @@ pub fn score_mail(mail: &Mail, keywords: &[String]) -> Option<i64> {
     Some(total)
 }
 
+/// Fast-path scorer for pre-lowercased metadata fields (avoids repeated `.to_lowercase()` allocations
+/// when scanning tens of thousands of emails in parallel across CPU cores).
+pub fn score_prelowercased(
+    subject_low: &str,
+    att_low: &str,
+    from_name_low: &str,
+    from_email_low: &str,
+    keywords_low: &[String],
+) -> Option<i64> {
+    if keywords_low.is_empty() {
+        return Some(0);
+    }
+
+    let mut total = 0i64;
+    for ql in keywords_low {
+        if ql.is_empty() {
+            continue;
+        }
+        let mut best: Option<i64> = None;
+
+        if let Some(s) = score_field_low(subject_low, ql) {
+            best = Some(best.map_or(s * 3, |cur| cur.max(s * 3)));
+        }
+        if !att_low.is_empty() {
+            if let Some(s) = score_field_low(att_low, ql) {
+                let w = (s * 5) / 2;
+                best = Some(best.map_or(w, |cur| cur.max(w)));
+            }
+        }
+        if let Some(s) = score_field_low(from_name_low, ql) {
+            best = Some(best.map_or(s * 2, |cur| cur.max(s * 2)));
+        }
+        if let Some(s) = score_field_low(from_email_low, ql) {
+            best = Some(best.map_or(s * 2, |cur| cur.max(s * 2)));
+        }
+
+        total += best?;
+    }
+    Some(total)
+}
+
+fn score_field_low(t_low: &str, q_low: &str) -> Option<i64> {
+    if let Some(pos) = t_low.find(q_low) {
+        return Some(550 - (pos.min(200) as i64 / 4));
+    }
+
+    if q_low.len() < 2 {
+        return None;
+    }
+
+    // Fast ASCII zero-allocation path (handles 99% of English emails/attachments without any Vec alloc)
+    if q_low.is_ascii() {
+        let qb = q_low.as_bytes();
+        let tb = t_low.as_bytes();
+        let mut best = subsequence_score_ascii(tb, qb);
+
+        if qb.len() >= 4 && qb.len() <= 32 {
+            let max_dist = if qb.len() >= 7 { 2 } else { 1 };
+            let q_mask = ascii_letter_mask(qb);
+
+            for word in tb.split(|b| !b.is_ascii_alphanumeric()) {
+                if word.len() < 3 || word.len() > 48 {
+                    continue;
+                }
+                if word.len().abs_diff(qb.len()) > max_dist {
+                    continue;
+                }
+                // Bitmask quick reject: if more than `max_dist` distinct query letters are missing, impossible!
+                let missing = (q_mask & !ascii_letter_mask(word)).count_ones() as usize;
+                if missing > max_dist {
+                    continue;
+                }
+                let dist = damerau_levenshtein_bytes_stack(qb, word);
+                if dist <= max_dist {
+                    let score = 300 - (dist as i64 * 90);
+                    best = Some(best.map_or(score, |cur| cur.max(score)));
+                }
+            }
+        }
+        return best;
+    }
+
+    // Unicode / CJK path
+    let q_chars: Vec<char> = q_low.chars().collect();
+    if q_chars.len() < 2 {
+        return None;
+    }
+    subsequence_score(t_low, &q_chars, None)
+}
+
+#[inline]
+fn ascii_letter_mask(bytes: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    for &b in bytes {
+        if b.is_ascii_lowercase() {
+            mask |= 1u64 << (b - b'a');
+        } else if b.is_ascii_digit() {
+            mask |= 1u64 << (26 + (b - b'0'));
+        }
+    }
+    mask
+}
+
+#[inline]
+fn subsequence_score_ascii(tb: &[u8], qb: &[u8]) -> Option<i64> {
+    if qb.len() > tb.len() {
+        return None;
+    }
+    let mut qi = 0usize;
+    let mut prev_idx: Option<usize> = None;
+    let mut score = 200i64;
+
+    for (ti, &tc) in tb.iter().enumerate() {
+        if tc == qb[qi] {
+            if let Some(prev) = prev_idx {
+                if ti == prev + 1 {
+                    score += 25;
+                } else {
+                    let gap = (ti - prev - 1) as i64;
+                    score -= gap.min(20) * 3;
+                }
+            }
+            if ti == 0 || !tb[ti - 1].is_ascii_alphanumeric() {
+                score += 18;
+            }
+            prev_idx = Some(ti);
+            qi += 1;
+            if qi == qb.len() {
+                return Some(score.max(10));
+            }
+        }
+    }
+    None
+}
+
+/// Zero-allocation stack-allocated Damerau-Levenshtein for ASCII words (len <= 48).
+#[inline]
+fn damerau_levenshtein_bytes_stack(a: &[u8], b: &[u8]) -> usize {
+    let m = a.len();
+    let n = b.len();
+    let mut prev2 = [0usize; 50];
+    let mut prev1 = [0usize; 50];
+    let mut curr = [0usize; 50];
+
+    for j in 0..=n {
+        prev1[j] = j;
+    }
+
+    for i in 1..=m {
+        curr[0] = i;
+        let ai = a[i - 1];
+        for j in 1..=n {
+            let cost = usize::from(ai != b[j - 1]);
+            let mut val = (prev1[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(prev2[j - 2] + 1);
+            }
+            curr[j] = val;
+        }
+        prev2[..=n].copy_from_slice(&prev1[..=n]);
+        prev1[..=n].copy_from_slice(&curr[..=n]);
+    }
+    prev1[n]
+}
+
 /// Scores a single text field against one query token.
 /// When `tight_window` is true (used for long email bodies), subsequence matches
 /// must occur within a compact span to avoid noisy false positives across paragraphs.

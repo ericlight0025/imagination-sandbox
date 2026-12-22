@@ -1,0 +1,248 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::Utc;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::config::Config;
+use crate::db::MailDb;
+use crate::model::Mail;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Search,
+    Attachments,
+}
+
+pub struct App {
+    pub config: Config,
+    pub db: MailDb,
+    pub mode: InputMode,
+    pub active_view_key: Option<char>,
+    pub view_counts: Vec<(char, usize)>,
+    pub query: String,
+    pub mails: Vec<Mail>,
+    pub selected: usize,
+    pub preview_scroll: u16,
+    pub denoise_enabled: bool,
+    pub total_indexed: usize,
+    pub last_elapsed: Duration,
+    pub highlight_terms: Vec<String>,
+    pub status_message: Option<String>,
+    pub should_quit: bool,
+}
+
+impl App {
+    pub fn new(config: Config, db: MailDb) -> Result<Self> {
+        let mut app = Self {
+            config,
+            db,
+            mode: InputMode::Normal,
+            active_view_key: Some('0'),
+            view_counts: Vec::new(),
+            query: String::new(),
+            mails: Vec::new(),
+            selected: 0,
+            preview_scroll: 0,
+            denoise_enabled: true,
+            total_indexed: 0,
+            last_elapsed: Duration::from_micros(0),
+            highlight_terms: Vec::new(),
+            status_message: None,
+            should_quit: false,
+        };
+        app.refresh_counts()?;
+        app.run_search()?;
+        Ok(app)
+    }
+
+    pub fn selected_mail(&self) -> Option<&Mail> {
+        self.mails.get(self.selected)
+    }
+
+    pub fn refresh_counts(&mut self) -> Result<()> {
+        let now = Utc::now();
+        self.total_indexed = self.db.count_all()?;
+        self.view_counts.clear();
+        for view in &self.config.views {
+            let res = self.db.search(&view.query, &self.config.vip_contacts, now)?;
+            self.view_counts.push((view.key, res.mails.len()));
+        }
+        Ok(())
+    }
+
+    pub fn run_search(&mut self) -> Result<()> {
+        let now = Utc::now();
+        let res = self
+            .db
+            .search(&self.query, &self.config.vip_contacts, now)?;
+        self.mails = res.mails;
+        self.last_elapsed = res.elapsed;
+        self.highlight_terms = res.parsed.highlight_terms();
+        if self.mails.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.mails.len() {
+            self.selected = self.mails.len() - 1;
+        }
+        self.preview_scroll = 0;
+        Ok(())
+    }
+
+    pub fn select_view(&mut self, key: char) -> Result<()> {
+        if let Some(view) = self.config.views.iter().find(|v| v.key == key).cloned() {
+            self.active_view_key = Some(view.key);
+            self.query = view.query;
+            self.selected = 0;
+            self.status_message = Some(format!("已切換視圖 [{}] {}", view.key, view.name));
+            self.run_search()?;
+        }
+        Ok(())
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+        match self.mode {
+            InputMode::Search => self.handle_search_key(key),
+            InputMode::Attachments => self.handle_attachments_key(key),
+            InputMode::Normal => self.handle_normal_key(key),
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) -> Result<()> {
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) | (KeyCode::Enter, _) => {
+                self.mode = InputMode::Normal;
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                self.query.clear();
+                self.active_view_key = None;
+                self.run_search()?;
+            }
+            (KeyCode::Backspace, _) => {
+                self.query.pop();
+                self.active_view_key = None;
+                self.run_search()?;
+            }
+            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.query.push(c);
+                self.active_view_key = None;
+                self.run_search()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_attachments_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('q') | KeyCode::Enter => {
+                self.mode = InputMode::Normal;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) -> Result<()> {
+        self.status_message = None;
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('/') => {
+                self.mode = InputMode::Search;
+            }
+            KeyCode::Esc => {
+                if !self.query.is_empty() {
+                    self.select_view('0')?;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !self.mails.is_empty() && self.selected + 1 < self.mails.len() {
+                    self.selected += 1;
+                    self.preview_scroll = 0;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                    self.preview_scroll = 0;
+                }
+            }
+            KeyCode::Char('J') | KeyCode::PageDown => {
+                self.preview_scroll = self.preview_scroll.saturating_add(4);
+            }
+            KeyCode::Char('K') | KeyCode::PageUp => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(4);
+            }
+            KeyCode::Char('g') => {
+                self.selected = 0;
+                self.preview_scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                if !self.mails.is_empty() {
+                    self.selected = self.mails.len() - 1;
+                    self.preview_scroll = 0;
+                }
+            }
+            KeyCode::Char('d') => {
+                self.denoise_enabled = !self.denoise_enabled;
+                self.preview_scroll = 0;
+                self.status_message = Some(if self.denoise_enabled {
+                    "已開啟內文去噪（摺疊引用與免責聲明）".to_string()
+                } else {
+                    "已顯示完整原始內文".to_string()
+                });
+            }
+            KeyCode::Char('u') => {
+                if let Some(id) = self.selected_mail().map(|m| m.id.clone()) {
+                    let unread = self.db.toggle_unread(&id)?;
+                    self.refresh_counts()?;
+                    self.run_search()?;
+                    self.status_message = Some(if unread {
+                        "已標記為未讀".to_string()
+                    } else {
+                        "已標記為已讀".to_string()
+                    });
+                }
+            }
+            KeyCode::Char('f') => {
+                if let Some(id) = self.selected_mail().map(|m| m.id.clone()) {
+                    let flagged = self.db.toggle_flagged(&id)?;
+                    self.refresh_counts()?;
+                    self.run_search()?;
+                    self.status_message = Some(if flagged {
+                        "已加上待辦標記 ★".to_string()
+                    } else {
+                        "已移除待辦標記".to_string()
+                    });
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(mail) = self.selected_mail() {
+                    if mail.has_attachments() {
+                        self.mode = InputMode::Attachments;
+                    } else {
+                        self.status_message = Some("這封信沒有附件".to_string());
+                    }
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(mail) = self.selected_mail().cloned() {
+                    std::fs::create_dir_all("exports")?;
+                    let path = format!("exports/{}.md", mail.id);
+                    std::fs::write(&path, mail.to_markdown())?;
+                    self.status_message = Some(format!("已匯出 Markdown → {}", path));
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(mail) = self.selected_mail() {
+                    self.status_message = Some(format!("Outlook 連結：{}", mail.web_link));
+                }
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                self.select_view(c)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

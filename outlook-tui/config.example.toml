@@ -1,0 +1,41 @@
+# 複製成 config.toml 後即可自訂你的 VIP 名單、快捷視圖與 Outlook Graph 設定
+db_path = "outlook_tui.db"
+
+# 主管 / 重要聯絡人清單（供 [3] 主管 / VIP 視圖與 is:vip 查詢使用）
+vip_contacts = [
+  "vp.lin@company.com",
+  "alex.chen@company.com",
+  "director.wu@company.com",
+]
+
+# 數字鍵一鍵切換常用視圖（可自由新增 4~9）
+[[views]]
+key = "0"
+name = "全部"
+query = ""
+
+[[views]]
+key = "1"
+name = "只寄給我(未讀)"
+query = "is:unread is:direct"
+
+[[views]]
+key = "2"
+name = "近7天附件"
+query = "has:attachment after:7d"
+
+[[views]]
+key = "3"
+name = "主管 / VIP"
+query = "is:vip"
+
+[[views]]
+key = "4"
+name = "已標記待辦"
+query = "is:flagged"
+
+# Microsoft Graph API 設定（之後要連真 Outlook 時填入）
+[graph]
+client_id = ""
+tenant_id = "common"
+user_email = "me@company.com"

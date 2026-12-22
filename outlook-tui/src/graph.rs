@@ -256,6 +256,11 @@ impl GraphClient {
 
                 Mail {
                     id: gm.id,
+                    mailbox: if self.config.user_email.is_empty() {
+                        "default".to_string()
+                    } else {
+                        self.config.user_email.clone()
+                    },
                     subject: gm.subject.unwrap_or_else(|| "(No Subject)".to_string()),
                     from_name,
                     from_email,

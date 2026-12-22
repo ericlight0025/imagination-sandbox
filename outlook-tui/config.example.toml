@@ -1,5 +1,14 @@
-# 複製成 config.toml 後即可自訂你的 VIP 名單、快捷視圖與 Outlook Graph 設定
+# 複製成 config.toml 後即可自訂你的指定信箱、VIP 名單、快捷視圖與 Outlook Graph 設定
 db_path = "outlook_tui.db"
+
+# 預設鎖定查詢的單一信箱（不會把全部信箱混在一起）
+default_mailbox = "work@company.com"
+
+# 可用 Tab 鍵切換的信箱清單
+mailboxes = [
+  "work@company.com",
+  "personal@outlook.com",
+]
 
 # 主管 / 重要聯絡人清單（供 [3] 主管 / VIP 視圖與 is:vip 查詢使用）
 vip_contacts = [
@@ -8,10 +17,10 @@ vip_contacts = [
   "director.wu@company.com",
 ]
 
-# 數字鍵一鍵切換常用視圖（可自由新增 4~9）
+# 數字鍵一鍵切換常用視圖（只針對目前鎖定的信箱查詢，可自由新增 4~9）
 [[views]]
 key = "0"
-name = "全部"
+name = "本信箱全部"
 query = ""
 
 [[views]]
@@ -38,4 +47,4 @@ query = "is:flagged"
 [graph]
 client_id = ""
 tenant_id = "common"
-user_email = "me@company.com"
+user_email = "work@company.com"

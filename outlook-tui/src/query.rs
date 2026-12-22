@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedQuery {
+    pub mailbox: Option<String>,
     pub from: Vec<String>,
     pub to: Vec<String>,
     pub subject: Vec<String>,
@@ -28,6 +29,7 @@ impl ParsedQuery {
                     continue;
                 }
                 match key_low.as_str() {
+                    "mailbox" | "account" => parsed.mailbox = Some(val_trimmed.to_lowercase()),
                     "from" => parsed.from.push(val_trimmed.to_string()),
                     "to" => parsed.to.push(val_trimmed.to_string()),
                     "subject" => parsed.subject.push(val_trimmed.to_string()),

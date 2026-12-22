@@ -2,19 +2,19 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::model::{Attachment, Mail};
 
-/// Generates a realistic mix of Taiwanese/English workplace emails covering:
-/// - Direct unread emails (View 1)
-/// - Recent emails with attachments within 7 days (View 2)
-/// - Boss / VIP emails (View 3)
-/// - Broadcasts, newsletters, CC-only noise, and older attachments to test filtering & denoising.
+/// Generates a realistic mix of emails across two isolated mailboxes:
+/// - `work@company.com` (10 workplace emails)
+/// - `personal@outlook.com` (3 personal emails)
+/// so single-mailbox scoping and Tab switching can be verified immediately.
 pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
     vec![
         Mail {
             id: "msg-001".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "Q4 預算審核 & Project Timeline 定案 [PDF]".to_string(),
             from_name: "Alex Chen (工程主管)".to_string(),
             from_email: "alex.chen@company.com".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec!["finance-ops@company.com".to_string()],
             received_at: now - Duration::hours(2),
             body_text: concat!(
@@ -26,7 +26,7 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
                 "- 附件的 Sheet 3 已整合財務部最新報價\n\n",
                 "有任何問題直接回我或明天早會對一下。\n\n",
                 "Best,\nAlex\n\n",
-                "On Mon, Dec 21, 2026 at 10:15 AM Me <me@company.com> wrote:\n",
+                "On Mon, Dec 21, 2026 at 10:15 AM Me <work@company.com> wrote:\n",
                 "> Alex, 請問 Q4 預算的最終數字財務簽核了嗎？\n",
                 "> 我們這邊需要確認後才能開採購單。\n\n",
                 "CONFIDENTIALITY NOTICE: This email and any attachments are confidential."
@@ -52,10 +52,11 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-002".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "Re: 明天 10:00 系統架構 Review 確認".to_string(),
             from_name: "VP Lin (林副總)".to_string(),
             from_email: "vp.lin@company.com".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec![],
             received_at: now - Duration::hours(5),
             body_text: concat!(
@@ -78,6 +79,7 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-003".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "[全公司公告] 2027 年春節連假與尾牙抽獎報名通知".to_string(),
             from_name: "HR & Admin".to_string(),
             from_email: "hr-announce@company.com".to_string(),
@@ -105,10 +107,11 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-004".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "廠商報價單更新：AWS / GCP 雲端年度合約".to_string(),
             from_name: "Mina Tsai (採購部)".to_string(),
             from_email: "mina.tsai@company.com".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec!["alex.chen@company.com".to_string()],
             received_at: now - Duration::days(1) - Duration::hours(3),
             body_text: concat!(
@@ -138,11 +141,12 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-005".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "[GitHub] [core-api] PR #482 merged: Fix token refresh race condition".to_string(),
             from_name: "GitHub Notifications".to_string(),
             from_email: "notifications@github.com".to_string(),
             to_addrs: vec!["eng-alerts@company.com".to_string()],
-            cc_addrs: vec!["me@company.com".to_string()],
+            cc_addrs: vec!["work@company.com".to_string()],
             received_at: now - Duration::days(1) - Duration::hours(8),
             body_text: concat!(
                 "Merged #482 into main.\n\n",
@@ -160,10 +164,11 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-006".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "客戶端 API 串接規格書 v1.4 (含錯誤碼對照)".to_string(),
             from_name: "Kevin Huang (Partner Tech)".to_string(),
             from_email: "kevin.huang@partner-tech.io".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec!["pm-team@company.com".to_string()],
             received_at: now - Duration::days(3),
             body_text: concat!(
@@ -193,10 +198,11 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-007".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "1-on-1 紀錄與明年 Q1 職涯目標討論".to_string(),
             from_name: "Director Wu (吳總監)".to_string(),
             from_email: "director.wu@company.com".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec![],
             received_at: now - Duration::days(4),
             body_text: concat!(
@@ -216,6 +222,7 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-008".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "Weekly IT Security Digest — 12月資安提醒".to_string(),
             from_name: "InfoSec Team".to_string(),
             from_email: "infosec@company.com".to_string(),
@@ -238,10 +245,11 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-009".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "Q3 專案結案報告與財務請款單（歷史歸檔）".to_string(),
             from_name: "Alex Chen (工程主管)".to_string(),
             from_email: "alex.chen@company.com".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec!["finance-ops@company.com".to_string()],
             received_at: now - Duration::days(18),
             body_text: concat!(
@@ -262,10 +270,11 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
         },
         Mail {
             id: "msg-010".to_string(),
+            mailbox: "work@company.com".to_string(),
             subject: "請協助確認：下週三客戶 Demo 環境帳號權限".to_string(),
             from_name: "Sophie Wang (PM)".to_string(),
             from_email: "sophie.wang@company.com".to_string(),
-            to_addrs: vec!["me@company.com".to_string()],
+            to_addrs: vec!["work@company.com".to_string()],
             cc_addrs: vec![],
             received_at: now - Duration::hours(1),
             body_text: concat!(
@@ -285,6 +294,66 @@ pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
                 size_bytes: 94_208,
                 content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_string(),
             }],
+        },
+        // --- Separate personal mailbox (isolated from work@company.com) ---
+        Mail {
+            id: "msg-p01".to_string(),
+            mailbox: "personal@outlook.com".to_string(),
+            subject: "12月信用卡電子帳單通知".to_string(),
+            from_name: "玉山銀行電子帳單".to_string(),
+            from_email: "ebill@esunbank.com.tw".to_string(),
+            to_addrs: vec!["personal@outlook.com".to_string()],
+            cc_addrs: vec![],
+            received_at: now - Duration::hours(4),
+            body_text: "親愛的卡友您好，本期 12 月信用卡電子帳單已寄出，繳款截止日為 2027/01/05。".to_string(),
+            is_unread: true,
+            is_direct: true,
+            is_flagged: false,
+            folder: "inbox".to_string(),
+            web_link: "https://outlook.live.com/mail/id/msg-p01".to_string(),
+            attachments: vec![Attachment {
+                name: "ESUN_Statement_202612.pdf".to_string(),
+                size_bytes: 412_000,
+                content_type: "application/pdf".to_string(),
+            }],
+        },
+        Mail {
+            id: "msg-p02".to_string(),
+            mailbox: "personal@outlook.com".to_string(),
+            subject: "東京機票訂位確認單 (JX800)".to_string(),
+            from_name: "STARLUX Airlines".to_string(),
+            from_email: "booking@starlux-airlines.com".to_string(),
+            to_addrs: vec!["personal@outlook.com".to_string()],
+            cc_addrs: vec![],
+            received_at: now - Duration::days(2),
+            body_text: "感謝您搭乘星宇航空，附件為您的電子機票與行程表（TPE -> NRT）。".to_string(),
+            is_unread: false,
+            is_direct: true,
+            is_flagged: true,
+            folder: "inbox".to_string(),
+            web_link: "https://outlook.live.com/mail/id/msg-p02".to_string(),
+            attachments: vec![Attachment {
+                name: "STARLUX_eTicket_JX800.pdf".to_string(),
+                size_bytes: 286_400,
+                content_type: "application/pdf".to_string(),
+            }],
+        },
+        Mail {
+            id: "msg-p03".to_string(),
+            mailbox: "personal@outlook.com".to_string(),
+            subject: "週末聚餐地點投票！".to_string(),
+            from_name: "阿明".to_string(),
+            from_email: "ming.lin@gmail.com".to_string(),
+            to_addrs: vec!["personal@outlook.com".to_string()],
+            cc_addrs: vec![],
+            received_at: now - Duration::hours(12),
+            body_text: "這週六晚上大家要吃火鍋還是燒肉？回覆一下我好訂位！".to_string(),
+            is_unread: true,
+            is_direct: true,
+            is_flagged: false,
+            folder: "inbox".to_string(),
+            web_link: "https://outlook.live.com/mail/id/msg-p03".to_string(),
+            attachments: vec![],
         },
     ]
 }

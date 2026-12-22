@@ -28,13 +28,19 @@ fn default_tenant_id() -> String {
 }
 
 fn default_user_email() -> String {
-    "me@company.com".to_string()
+    "work@company.com".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
+    /// Default mailbox to query on startup (scoped to a single mailbox, never all mixed).
+    #[serde(default = "default_mailbox")]
+    pub default_mailbox: String,
+    /// Configured mailboxes you can switch between with Tab in the TUI.
+    #[serde(default = "default_mailboxes")]
+    pub mailboxes: Vec<String>,
     #[serde(default = "default_vips")]
     pub vip_contacts: Vec<String>,
     #[serde(default = "default_saved_views")]
@@ -45,6 +51,17 @@ pub struct Config {
 
 fn default_db_path() -> PathBuf {
     PathBuf::from("outlook_tui.db")
+}
+
+fn default_mailbox() -> String {
+    "work@company.com".to_string()
+}
+
+fn default_mailboxes() -> Vec<String> {
+    vec![
+        "work@company.com".to_string(),
+        "personal@outlook.com".to_string(),
+    ]
 }
 
 fn default_vips() -> Vec<String> {
@@ -59,7 +76,7 @@ pub fn default_saved_views() -> Vec<SavedView> {
     vec![
         SavedView {
             key: '0',
-            name: "全部".to_string(),
+            name: "本信箱全部".to_string(),
             query: "".to_string(),
         },
         SavedView {
@@ -84,6 +101,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             db_path: default_db_path(),
+            default_mailbox: default_mailbox(),
+            mailboxes: default_mailboxes(),
             vip_contacts: default_vips(),
             views: default_saved_views(),
             graph: GraphConfig {

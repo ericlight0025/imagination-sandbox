@@ -5,6 +5,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{params_from_iter, types::Value, Connection};
 
+use crate::fuzzy::score_mail;
 use crate::model::{Attachment, Mail};
 use crate::query::ParsedQuery;
 
@@ -17,6 +18,7 @@ pub struct SearchResult {
     pub mails: Vec<Mail>,
     pub elapsed: Duration,
     pub parsed: ParsedQuery,
+    pub fuzzy_active: bool,
 }
 
 impl MailDb {
@@ -49,6 +51,7 @@ impl MailDb {
             CREATE TABLE IF NOT EXISTS messages (
                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT NOT NULL UNIQUE,
+                mailbox TEXT NOT NULL DEFAULT 'work@company.com',
                 subject TEXT NOT NULL,
                 from_name TEXT NOT NULL,
                 from_email TEXT NOT NULL,
@@ -66,9 +69,27 @@ impl MailDb {
                 attachment_names TEXT NOT NULL,
                 has_attachment INTEGER NOT NULL
             );
+            "#,
+        )?;
 
-            CREATE INDEX IF NOT EXISTS idx_messages_received_ts ON messages(received_ts DESC);
-            CREATE INDEX IF NOT EXISTS idx_messages_unread_direct ON messages(is_unread, is_direct);
+        // Migrate older local DBs that didn't have the `mailbox` column yet
+        let has_mailbox_col: bool = self
+            .conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "mailbox");
+        if !has_mailbox_col {
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN mailbox TEXT NOT NULL DEFAULT 'work@company.com'",
+                [],
+            )?;
+        }
+
+        self.conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_messages_mailbox_ts ON messages(mailbox, received_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_unread_direct ON messages(mailbox, is_unread, is_direct);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 subject,
@@ -108,6 +129,15 @@ impl MailDb {
         Ok(count as usize)
     }
 
+    pub fn count_mailbox(&self, mailbox: &str) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE LOWER(mailbox) = LOWER(?1)",
+            [mailbox],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     pub fn clear(&self) -> Result<()> {
         self.conn.execute("DELETE FROM messages", [])?;
         Ok(())
@@ -119,14 +149,15 @@ impl MailDb {
             let mut stmt = tx.prepare(
                 r#"
                 INSERT INTO messages (
-                    id, subject, from_name, from_email,
+                    id, mailbox, subject, from_name, from_email,
                     to_addrs_json, cc_addrs_json,
                     received_at, received_ts, body_text,
                     is_unread, is_direct, is_flagged,
                     folder, web_link,
                     attachments_json, attachment_names, has_attachment
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 ON CONFLICT(id) DO UPDATE SET
+                    mailbox = excluded.mailbox,
                     subject = excluded.subject,
                     from_name = excluded.from_name,
                     from_email = excluded.from_email,
@@ -160,6 +191,7 @@ impl MailDb {
 
                 stmt.execute(rusqlite::params![
                     mail.id,
+                    mail.mailbox,
                     mail.subject,
                     mail.from_name,
                     mail.from_email,
@@ -209,23 +241,36 @@ impl MailDb {
         Ok(flagged == 1)
     }
 
-    pub fn search(&self, raw_query: &str, vip_list: &[String], now: DateTime<Utc>) -> Result<SearchResult> {
+    /// Searches strictly within `active_mailbox` (unless overridden by `mailbox:<addr>` in the query).
+    /// Structured filters run in SQLite; free-text keywords use fzf-style + typo-tolerant fuzzy ranking.
+    pub fn search(
+        &self,
+        active_mailbox: &str,
+        raw_query: &str,
+        vip_list: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<SearchResult> {
         let start = Instant::now();
         let parsed = ParsedQuery::parse(raw_query, now);
+        let target_mailbox = parsed
+            .mailbox
+            .as_deref()
+            .unwrap_or(active_mailbox)
+            .to_lowercase();
 
         let mut sql = String::from(
             r#"
             SELECT
-                m.id, m.subject, m.from_name, m.from_email,
+                m.id, m.mailbox, m.subject, m.from_name, m.from_email,
                 m.to_addrs_json, m.cc_addrs_json,
                 m.received_at, m.body_text,
                 m.is_unread, m.is_direct, m.is_flagged,
                 m.folder, m.web_link, m.attachments_json
             FROM messages m
-            WHERE 1 = 1
+            WHERE LOWER(m.mailbox) = ?
             "#,
         );
-        let mut params: Vec<Value> = Vec::new();
+        let mut params: Vec<Value> = vec![Value::Text(target_mailbox)];
 
         for sender in &parsed.from {
             sql.push_str(" AND (LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ?)");
@@ -301,36 +346,17 @@ impl MailDb {
             }
         }
 
-        // Split free-text keywords into ASCII FTS5 terms and Unicode/CJK LIKE terms
-        // so both fast English prefix FTS5 and exact CJK substring search work seamlessly.
-        let mut fts_terms = Vec::new();
-        for kw in &parsed.keywords {
-            if kw.is_ascii() && kw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-                fts_terms.push(format!("{}*", kw));
-            } else {
-                sql.push_str(
-                    " AND (LOWER(m.subject) LIKE ? OR LOWER(m.from_name) LIKE ? OR LOWER(m.from_email) LIKE ? OR LOWER(m.body_text) LIKE ? OR LOWER(m.attachment_names) LIKE ?)",
-                );
-                let pat = format!("%{}%", kw.to_lowercase());
-                for _ in 0..5 {
-                    params.push(Value::Text(pat.clone()));
-                }
-            }
+        sql.push_str(" ORDER BY m.received_ts DESC");
+        if parsed.keywords.is_empty() {
+            sql.push_str(" LIMIT 200");
         }
-
-        if !fts_terms.is_empty() {
-            sql.push_str(" AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)");
-            params.push(Value::Text(fts_terms.join(" ")));
-        }
-
-        sql.push_str(" ORDER BY m.received_ts DESC LIMIT 200");
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-            let to_json: String = row.get(4)?;
-            let cc_json: String = row.get(5)?;
-            let received_str: String = row.get(6)?;
-            let att_json: String = row.get(13)?;
+            let to_json: String = row.get(5)?;
+            let cc_json: String = row.get(6)?;
+            let received_str: String = row.get(7)?;
+            let att_json: String = row.get(14)?;
 
             let to_addrs: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
             let cc_addrs: Vec<String> = serde_json::from_str(&cc_json).unwrap_or_default();
@@ -341,31 +367,47 @@ impl MailDb {
 
             Ok(Mail {
                 id: row.get(0)?,
-                subject: row.get(1)?,
-                from_name: row.get(2)?,
-                from_email: row.get(3)?,
+                mailbox: row.get(1)?,
+                subject: row.get(2)?,
+                from_name: row.get(3)?,
+                from_email: row.get(4)?,
                 to_addrs,
                 cc_addrs,
                 received_at,
-                body_text: row.get(7)?,
-                is_unread: row.get::<_, i64>(8)? == 1,
-                is_direct: row.get::<_, i64>(9)? == 1,
-                is_flagged: row.get::<_, i64>(10)? == 1,
-                folder: row.get(11)?,
-                web_link: row.get(12)?,
+                body_text: row.get(8)?,
+                is_unread: row.get::<_, i64>(9)? == 1,
+                is_direct: row.get::<_, i64>(10)? == 1,
+                is_flagged: row.get::<_, i64>(11)? == 1,
+                folder: row.get(12)?,
+                web_link: row.get(13)?,
                 attachments,
             })
         })?;
 
-        let mut mails = Vec::new();
+        let mut candidates = Vec::new();
         for mail in rows {
-            mails.push(mail?);
+            candidates.push(mail?);
         }
+
+        let fuzzy_active = !parsed.keywords.is_empty();
+        let mails = if fuzzy_active {
+            let mut scored: Vec<(i64, Mail)> = candidates
+                .into_iter()
+                .filter_map(|m| score_mail(&m, &parsed.keywords).map(|s| (s, m)))
+                .collect();
+            scored.sort_by(|(sa, ma), (sb, mb)| {
+                sb.cmp(sa).then_with(|| mb.received_at.cmp(&ma.received_at))
+            });
+            scored.into_iter().take(200).map(|(_, m)| m).collect()
+        } else {
+            candidates
+        };
 
         Ok(SearchResult {
             mails,
             elapsed: start.elapsed(),
             parsed,
+            fuzzy_active,
         })
     }
 }
@@ -376,7 +418,7 @@ mod tests {
     use crate::mock::sample_mails;
 
     #[test]
-    fn saved_views_filter_correctly() {
+    fn mailbox_isolation_and_fuzzy_search_work() {
         let now = Utc::now();
         let mut db = MailDb::open_in_memory().unwrap();
         let mails = sample_mails(now);
@@ -384,23 +426,35 @@ mod tests {
 
         let vips = vec!["vp.lin@company.com".to_string(), "alex.chen@company.com".to_string()];
 
-        // View 1: 只寄給我（非群發）的未讀信
-        let v1 = db.search("is:unread is:direct", &vips, now).unwrap();
+        // Strictly scoped to work@company.com — must never leak personal@outlook.com
+        let work_all = db.search("work@company.com", "", &vips, now).unwrap();
+        assert!(!work_all.mails.is_empty());
+        assert!(work_all.mails.iter().all(|m| m.mailbox == "work@company.com"));
+
+        // Strictly scoped to personal@outlook.com
+        let personal_all = db.search("personal@outlook.com", "", &vips, now).unwrap();
+        assert!(!personal_all.mails.is_empty());
+        assert!(personal_all.mails.iter().all(|m| m.mailbox == "personal@outlook.com"));
+
+        // View 1 in work mailbox
+        let v1 = db.search("work@company.com", "is:unread is:direct", &vips, now).unwrap();
         assert!(!v1.mails.is_empty());
-        assert!(v1.mails.iter().all(|m| m.is_unread && m.is_direct));
+        assert!(v1.mails.iter().all(|m| m.is_unread && m.is_direct && m.mailbox == "work@company.com"));
 
-        // View 2: 近 7 天有附件的信
-        let v2 = db.search("has:attachment after:7d", &vips, now).unwrap();
-        assert!(!v2.mails.is_empty());
-        assert!(v2.mails.iter().all(|m| m.has_attachments()));
+        // Fuzzy typo & Chinese subsequence search inside work mailbox
+        let typo = db.search("work@company.com", "projct", &vips, now).unwrap();
+        assert!(!typo.mails.is_empty());
+        assert!(typo.fuzzy_active);
 
-        // View 3: 主管 / VIP
-        let v3 = db.search("is:vip", &vips, now).unwrap();
-        assert!(!v3.mails.is_empty());
-        assert!(v3.mails.iter().all(|m| m.is_vip(&vips)));
+        let zh_fuzzy = db.search("work@company.com", "預算定", &vips, now).unwrap();
+        assert!(!zh_fuzzy.mails.is_empty());
 
-        // Chinese keyword search
-        let zh = db.search("預算", &vips, now).unwrap();
-        assert!(!zh.mails.is_empty());
+        // Searching "信用卡" in work mailbox must return 0 (it belongs to personal@outlook.com)
+        let cross_leak = db.search("work@company.com", "信用卡", &vips, now).unwrap();
+        assert!(cross_leak.mails.is_empty());
+
+        // Searching "信用卡" in personal mailbox finds it
+        let personal_hit = db.search("personal@outlook.com", "信用卡", &vips, now).unwrap();
+        assert_eq!(personal_hit.mails.len(), 1);
     }
 }

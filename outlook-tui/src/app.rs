@@ -19,6 +19,7 @@ pub struct App {
     pub config: Config,
     pub db: MailDb,
     pub mode: InputMode,
+    pub active_mailbox: String,
     pub active_view_key: Option<char>,
     pub view_counts: Vec<(char, usize)>,
     pub query: String,
@@ -26,19 +27,25 @@ pub struct App {
     pub selected: usize,
     pub preview_scroll: u16,
     pub denoise_enabled: bool,
-    pub total_indexed: usize,
+    pub total_in_mailbox: usize,
     pub last_elapsed: Duration,
+    pub fuzzy_active: bool,
     pub highlight_terms: Vec<String>,
     pub status_message: Option<String>,
     pub should_quit: bool,
 }
 
 impl App {
-    pub fn new(config: Config, db: MailDb) -> Result<Self> {
+    pub fn new(config: Config, db: MailDb, initial_mailbox: Option<String>) -> Result<Self> {
+        let active_mailbox = initial_mailbox
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| config.default_mailbox.clone());
+
         let mut app = Self {
             config,
             db,
             mode: InputMode::Normal,
+            active_mailbox,
             active_view_key: Some('0'),
             view_counts: Vec::new(),
             query: String::new(),
@@ -46,8 +53,9 @@ impl App {
             selected: 0,
             preview_scroll: 0,
             denoise_enabled: true,
-            total_indexed: 0,
+            total_in_mailbox: 0,
             last_elapsed: Duration::from_micros(0),
+            fuzzy_active: false,
             highlight_terms: Vec::new(),
             status_message: None,
             should_quit: false,
@@ -61,12 +69,37 @@ impl App {
         self.mails.get(self.selected)
     }
 
+    pub fn cycle_mailbox(&mut self) -> Result<()> {
+        if self.config.mailboxes.is_empty() {
+            return Ok(());
+        }
+        let cur_idx = self
+            .config
+            .mailboxes
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&self.active_mailbox))
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % self.config.mailboxes.len();
+        self.active_mailbox = self.config.mailboxes[next_idx].clone();
+        self.selected = 0;
+        self.preview_scroll = 0;
+        self.refresh_counts()?;
+        self.run_search()?;
+        self.status_message = Some(format!("已切換指定信箱 → {}", self.active_mailbox));
+        Ok(())
+    }
+
     pub fn refresh_counts(&mut self) -> Result<()> {
         let now = Utc::now();
-        self.total_indexed = self.db.count_all()?;
+        self.total_in_mailbox = self.db.count_mailbox(&self.active_mailbox)?;
         self.view_counts.clear();
         for view in &self.config.views {
-            let res = self.db.search(&view.query, &self.config.vip_contacts, now)?;
+            let res = self.db.search(
+                &self.active_mailbox,
+                &view.query,
+                &self.config.vip_contacts,
+                now,
+            )?;
             self.view_counts.push((view.key, res.mails.len()));
         }
         Ok(())
@@ -74,11 +107,15 @@ impl App {
 
     pub fn run_search(&mut self) -> Result<()> {
         let now = Utc::now();
-        let res = self
-            .db
-            .search(&self.query, &self.config.vip_contacts, now)?;
+        let res = self.db.search(
+            &self.active_mailbox,
+            &self.query,
+            &self.config.vip_contacts,
+            now,
+        )?;
         self.mails = res.mails;
         self.last_elapsed = res.elapsed;
+        self.fuzzy_active = res.fuzzy_active;
         self.highlight_terms = res.parsed.highlight_terms();
         if self.mails.is_empty() {
             self.selected = 0;
@@ -94,7 +131,10 @@ impl App {
             self.active_view_key = Some(view.key);
             self.query = view.query;
             self.selected = 0;
-            self.status_message = Some(format!("已切換視圖 [{}] {}", view.key, view.name));
+            self.status_message = Some(format!(
+                "[{}] 視圖 [{}] {}",
+                self.active_mailbox, view.key, view.name
+            ));
             self.run_search()?;
         }
         Ok(())
@@ -147,6 +187,7 @@ impl App {
         self.status_message = None;
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Tab => self.cycle_mailbox()?,
             KeyCode::Char('/') => {
                 self.mode = InputMode::Search;
             }

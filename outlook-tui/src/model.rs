@@ -26,6 +26,7 @@ impl Attachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mail {
     pub id: String,
+    pub mailbox: String,
     pub subject: String,
     pub from_name: String,
     pub from_email: String,

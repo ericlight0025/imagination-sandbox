@@ -50,14 +50,15 @@ pub fn render(frame: &mut Frame, app: &App) {
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let elapsed_ms = app.last_elapsed.as_secs_f64() * 1000.0;
+    let mode_tag = if app.fuzzy_active { " · Fuzzy" } else { "" };
     let right_text = format!(
-        "● Indexed {} mails (SQLite FTS5) · {:.2}ms ",
-        app.total_indexed, elapsed_ms
+        "● {} mails{} · {:.2}ms ",
+        app.total_in_mailbox, mode_tag, elapsed_ms
     );
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(right_text.len() as u16 + 2)])
+        .constraints([Constraint::Min(30), Constraint::Length(right_text.len() as u16 + 2)])
         .split(area);
 
     let left = Paragraph::new(Line::from(vec![
@@ -68,7 +69,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 .bg(ACCENT_BLUE)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" v0.1.0", Style::default().fg(FG_MUTED)),
+        Span::raw(" "),
+        Span::styled(
+            format!(" 📬 {} ", app.active_mailbox),
+            Style::default()
+                .fg(BG_DARK)
+                .bg(ACCENT_MAGENTA)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" [Tab 切換信箱]", Style::default().fg(FG_MUTED)),
     ]));
 
     let right = Paragraph::new(Line::from(vec![Span::styled(
@@ -113,9 +122,12 @@ fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
     let is_editing = app.mode == InputMode::Search;
     let border_color = if is_editing { BORDER_ACTIVE } else { BORDER_DIM };
     let title = if is_editing {
-        " Search (live · Esc/Enter 完成 · Ctrl+U 清除) "
+        format!(" Fuzzy Search in {} (Esc/Enter 完成 · Ctrl+U 清除) ", app.active_mailbox)
     } else {
-        " Search (按 / 輸入關鍵字或 from: is:unread is:direct has:attachment after:7d is:vip) "
+        format!(
+            " Fuzzy Search in {} (按 / 模糊搜尋，支援跳字/拼錯字 + from: is:unread has:attachment) ",
+            app.active_mailbox
+        )
     };
 
     let mut spans = vec![
@@ -126,7 +138,7 @@ fn render_search_bar(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled("█", Style::default().fg(ACCENT_BLUE)));
     } else if app.query.is_empty() {
         spans.push(Span::styled(
-            "試試: from:alex 預算 has:attachment",
+            "試試模糊查: projct / q4pdf / 預算定 / from:alex budgt",
             Style::default().fg(FG_MUTED),
         ));
     }
@@ -409,14 +421,14 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let hints = Line::from(vec![
-        Span::styled(" [0-3]", Style::default().fg(ACCENT_CYAN)),
+        Span::styled(" [Tab]", Style::default().fg(ACCENT_MAGENTA)),
+        Span::styled(" Mailbox  ", Style::default().fg(FG_MUTED)),
+        Span::styled("[0-3]", Style::default().fg(ACCENT_CYAN)),
         Span::styled(" Views  ", Style::default().fg(FG_MUTED)),
         Span::styled("[/]", Style::default().fg(ACCENT_CYAN)),
-        Span::styled(" Search  ", Style::default().fg(FG_MUTED)),
+        Span::styled(" Fuzzy  ", Style::default().fg(FG_MUTED)),
         Span::styled("[j/k]", Style::default().fg(ACCENT_CYAN)),
         Span::styled(" Nav  ", Style::default().fg(FG_MUTED)),
-        Span::styled("[J/K]", Style::default().fg(ACCENT_CYAN)),
-        Span::styled(" Scroll  ", Style::default().fg(FG_MUTED)),
         Span::styled("[u]", Style::default().fg(ACCENT_CYAN)),
         Span::styled(" Read  ", Style::default().fg(FG_MUTED)),
         Span::styled("[f]", Style::default().fg(ACCENT_CYAN)),
@@ -426,7 +438,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("[a]", Style::default().fg(ACCENT_CYAN)),
         Span::styled(" Attach  ", Style::default().fg(FG_MUTED)),
         Span::styled("[y]", Style::default().fg(ACCENT_CYAN)),
-        Span::styled(" Export MD  ", Style::default().fg(FG_MUTED)),
+        Span::styled(" Export  ", Style::default().fg(FG_MUTED)),
         Span::styled("[q]", Style::default().fg(ACCENT_CYAN)),
         Span::styled(" Quit", Style::default().fg(FG_MUTED)),
     ]);

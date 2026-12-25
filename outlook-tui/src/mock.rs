@@ -5,7 +5,8 @@ use crate::model::{Attachment, Mail};
 /// Generates a realistic mix of emails across two isolated mailboxes:
 /// - `work@company.com` (10 workplace emails)
 /// - `personal@outlook.com` (3 personal emails)
-/// so single-mailbox scoping and Tab switching can be verified immediately.
+///
+/// This allows single-mailbox scoping and Tab switching to be verified immediately.
 pub fn sample_mails(now: DateTime<Utc>) -> Vec<Mail> {
     vec![
         Mail {

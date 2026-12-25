@@ -154,17 +154,30 @@ cargo test
 | :--- | :--- |
 | `Tab` | 切換指定信箱（只查該信箱） |
 | `0` ~ `3` | 切換目前信箱的 Saved Views（可在 `config.toml` 自訂 `4`~`9`） |
-| `/` | 進入即時模糊搜尋（`Esc`/`Enter` 完成，`Ctrl+U` 清除） |
-| `j` / `k` 或 `↓` / `↑` | 上下選擇信件 |
-| `g` / `G` | 跳到第一封 / 最後一封 |
-| `J` / `K` 或 `PgDn` / `PgUp` | 捲動右側信件預覽 |
+| `/` | 進入即時模糊搜尋（語法自動著色 + 右側提示，`Esc`/`Enter` 完成，`Ctrl+U` 清除） |
+| `h` / `l` 或 `←` / `→` | 切換左欄清單 / 右欄預覽焦點（高亮焦點邊框） |
+| `j` / `k` 或 `↓` / `↑` | 上下選擇信件（聚焦右欄時直接捲動信件內文） |
+| `n` / `N` | 跳轉至預覽內文下一個 / 上一個命中關鍵字（標題顯示 `Match x/y`） |
+| `g` / `G` | 跳到第一封 / 最後一封（或預覽頂端） |
+| `J` / `K` 或 `PgDn` / `PgUp` | 快速捲動右側信件預覽 |
 | `u` | 切換未讀 / 已讀（同步更新視圖計數與 SQLite） |
 | `f` | 切換待辦標記 ★ |
 | `d` | 切換內文去噪（摺疊 / 展開歷史引用與簽名檔） |
 | `a` | 開啟附件清單視窗 |
-| `y` | 匯出 Markdown 至 `exports/<id>.md` |
+| `y` | 安全匯出 Markdown 至 `exports/<id>.md` |
 | `o` | 顯示原信 Outlook Web 連結 |
+| `?` | 開啟快捷鍵與查詢語法速查彈窗 |
 | `q` | 離開 |
+
+---
+
+## 安全性設計（Security）
+
+- **SQL Injection 防護**：所有 SQLite 查詢條件皆採 `rusqlite` 參數化綁定（`?`），FTS5 雙引號完整跳脫。
+- **路徑穿越防護（Path Traversal）**：匯出 Markdown 前透過 `sanitize_filename` 嚴格過濾信件 ID（僅保留 `[A-Za-z0-9_-]` 並限制長度），防止異常 Graph ID 寫出目標資料夾外。
+- **OAuth URL 驗證**：Microsoft Graph 登入前驗證 `tenant_id` 字元白名單，避免 URL 注入。
+- **本地檔案權限保護（Unix）**：SQLite 資料庫與匯出的 Markdown 檔案在 Linux / macOS 自動設為 `0600`（僅本人可讀寫）。
+- **純 Rust TLS**：使用 `reqwest` + `rustls-tls`，無 OpenSSL 系統相依風險。
 
 ---
 

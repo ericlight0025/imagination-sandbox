@@ -192,8 +192,8 @@ fn damerau_levenshtein_bytes_stack(a: &[u8], b: &[u8]) -> usize {
     let mut prev1 = [0usize; 50];
     let mut curr = [0usize; 50];
 
-    for j in 0..=n {
-        prev1[j] = j;
+    for (j, slot) in prev1.iter_mut().enumerate().take(n + 1) {
+        *slot = j;
     }
 
     for i in 1..=m {
@@ -342,11 +342,11 @@ fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
     let n = b.len();
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
 
-    for i in 0..=m {
-        dp[i][0] = i;
+    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
+        row[0] = i;
     }
-    for j in 0..=n {
-        dp[0][j] = j;
+    for (j, cell) in dp[0].iter_mut().enumerate().take(n + 1) {
+        *cell = j;
     }
 
     for i in 1..=m {
